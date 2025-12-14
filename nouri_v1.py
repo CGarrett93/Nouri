@@ -14,6 +14,8 @@ requests = []
 # A list of completed (or confirmed) transactions
 transactions = []
 next_transaction_id = 1  # simple incremental ID for each transaction
+next_donation_id = 1
+next_request_id = 1
 
 
 def parse_time(time_str):
@@ -53,6 +55,20 @@ def minutes_until_expiry(now_t, avail_t):
     return int(delta.total_seconds() // 60)
 
 
+def find_donation_by_id(donations, donation_id):
+    for d in donations:
+        if d.get("id") == donation_id:
+            return d
+    return None
+
+
+def find_request_by_id(requests, request_id):
+    for r in requests:
+        if r.get("id") == request_id:
+            return r
+    return None
+
+
 def match_donations_to_requests(donations, requests, current_time_str=None):
     """
     Match available donations to open requests.
@@ -83,6 +99,8 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
         if req.get("status") in ("completed", "canceled"):
             continue
 
+        made_progress = False
+
         # If for some reason needed_servings is 0 or less, skip as well
         if req.get("needed_servings", 0) <= 0:
             req["status"] = "completed"
@@ -90,21 +108,27 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
 
         # Keep matching this request against donors until it is satisfied
         # or we run out of donors or the operator stops.
-        while req["needed_servings"] > 0:
-            # Step 1: build a list of all valid donor candidates for THIS request
-            # each item: (donation_dict, expires_soon, minutes_left, can_fully_cover)
+        while True:
+            remaining_need = req["needed_servings"]
+
+            if remaining_need <= 0:
+                req["status"] = "completed"
+                break
+
             candidates = []
 
             for don in donations:
                 # City check (case-insensitive)
                 same_city = (
-                    don["city"].strip().lower() == req["city"].strip().lower()
+                        don["city"].strip().lower() == req["city"].strip().lower()
                 )
 
                 # Inventory check
-                donor_servings = don["servings"]
-                has_food_left = donor_servings > 0
-                can_fully_cover = donor_servings >= req["needed_servings"]
+                reserved = don.get("reserved_servings", 0)
+                donor_available = don["servings"] - reserved
+
+                has_food_left = donor_available > 0
+                can_fully_cover = donor_available >= remaining_need
 
                 # Food category check
                 don_category = don["food_category"].strip().lower()
@@ -112,7 +136,7 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
                 if pref_category is not None:
                     pref_category = pref_category.strip().lower()
                 food_matches = (
-                    pref_category is None or don_category == pref_category
+                        pref_category is None or don_category == pref_category
                 )
 
                 # Allergen safety
@@ -147,11 +171,11 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
 
                 # Only keep donors that pass all checks
                 if (
-                    same_city
-                    and food_matches
-                    and has_food_left
-                    and not allergen_conflict
-                    and not expired
+                        same_city
+                        and food_matches
+                        and has_food_left
+                        and not allergen_conflict
+                        and not expired
                 ):
                     candidates.append(
                         (don, expires_soon, minutes_left, can_fully_cover)
@@ -159,11 +183,12 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
 
             # Step 2: if no valid donors for this request, stop working on it
             if not candidates:
-                print(
-                    f"\nNo more valid donors found for request: "
-                    f"{req['shelter_name']} in {req['city']}.\n"
-                    f"Remaining need: {req['needed_servings']} servings.\n"
-                )
+                if made_progress:
+                    print(
+                        f"\nNo more valid donors found for request: "
+                        f"{req['shelter_name']} in {req['city']}.\n"
+                        f"Remaining need: {req['needed_servings']} servings.\n"
+                    )
                 break  # move on to the next request
 
             # Step 3: show a menu of candidate donors
@@ -172,10 +197,10 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
                 f"(still needs {req['needed_servings']} servings) in {req['city']}:"
             )
             for idx, (
-                don,
-                expires_soon,
-                minutes_left,
-                can_fully_cover,
+                    don,
+                    expires_soon,
+                    minutes_left,
+                    can_fully_cover,
             ) in enumerate(candidates, start=1):
                 raw_available = don.get("available_until", "unknown")
                 available_display = format_time_for_display(raw_available)
@@ -241,6 +266,7 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
 
             donor_servings = chosen_don["servings"]
             needed_servings = req["needed_servings"]
+            made_progress = True
 
             # Decide how many servings will actually be allocated
             if donor_servings >= needed_servings:
@@ -274,23 +300,27 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
             # Step 5: apply the chosen match (deduct + status + transaction)
 
             # 1) Update donor and request quantities
-            chosen_don["servings"] -= allocated
+            chosen_don["reserved_servings"] = (
+                    chosen_don.get("reserved_servings", 0) + allocated
+            )
+
             req["needed_servings"] -= allocated
 
             # 2) Update request status
             if req["needed_servings"] <= 0:
                 req["needed_servings"] = 0
-                req["status"] = "completed"
+                req["status"] = "matched"
                 print(
                     f"\nRequest for '{req['shelter_name']}' "
-                    f"has been fully satisfied.\n"
+                    f"is fully reserved. "
+                    f'(awaiting confirmation). \n'
                 )
             else:
                 # Some need remains; the request is still open but partially filled
                 req["status"] = "partial"
                 print(
-                    f"\nRequest for '{req['shelter_name']}' is now partially filled. "
-                    f"Remaining need: {req['needed_servings']} servings.\n"
+                    f"\nReserved {allocated} servings for '{req['shelter_name']}'. "
+                    f"Remaining need: {req['needed_servings']} servings. \n"
                 )
 
             # 3) Record this match in the 'matches' list used for the summary printout
@@ -310,7 +340,7 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
             )
 
             # 4) Create a transaction log entry for this portion of the request
-            completed_at = datetime.now().isoformat(timespec="minutes")
+            matched_at = datetime.now().isoformat(timespec="minutes")
             transactions.append(
                 {
                     "id": next_transaction_id,
@@ -321,8 +351,8 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
                     "food_category": chosen_don["food_category"],
                     "food_description": chosen_don["food_description"],
                     "created_at": req.get("created_at"),
-                    "completed_at": completed_at,
-                    "status": "completed",  # This match (portion) is complete
+                    "matched_at": matched_at,
+                    "status": "matched",
                 }
             )
             next_transaction_id += 1
@@ -332,7 +362,6 @@ def match_donations_to_requests(donations, requests, current_time_str=None):
                 break
 
     return matches
-
 
 
 def print_matches(matches):
@@ -377,9 +406,16 @@ def print_matches(matches):
 
 def print_remaining_donations(donations):
     print("\nRemaining donations:\n")
+
     for d in donations:
-        if d["servings"] <= 0:
-            continue  # skip donors with no food left
+        reserved = d.get("reserved_servings", 0)
+
+        available_now = d["servings"] - reserved
+        if available_now < 0:
+            available_now = 0
+
+        if d["servings"] <= 0 and reserved <= 0:
+            continue
 
         allergens = d.get("allergens", [])
         if allergens:
@@ -392,13 +428,17 @@ def print_remaining_donations(donations):
         available_display = format_time_for_display(raw_available)
 
         print(
-            f'{d["business_name"]}: {d["servings"]} servings of {d["food_category"]} '
-            f'left ({d["food_description"]} | storage: {storage_type}, '
+            f'{d["business_name"]}: {d["servings"]} total servings '
+            f'({available_now} available, {reserved} reserved) '
+            f'of {d["food_category"]} '
+            f'({d["food_description"]} | storage: {storage_type}, '
             f'available_until: {available_display}, allergens: {allergens_display})'
+
         )
 
 
 def add_donation_interactive(donations):
+    global next_donation_id
     print("\nAdd a new donation")
     print("(You can type 'back' to go to the previous step, or 'cancel' to stop.)\n")
 
@@ -569,21 +609,26 @@ def add_donation_interactive(donations):
 
     # Once we exit the loop, we have a complete donation
     donation = {
+        "id": next_donation_id,
         "business_name": temp["business_name"],
         "food_category": temp["food_category"],
         "food_description": temp["food_description"],
         "servings": temp["servings"],
+        "reserved_servings": 0,
         "city": temp["city"],
         "storage_type": temp["storage_type"],
         "available_until": temp["available_until"],
         "allergens": temp["allergens"],
     }
 
+    next_donation_id += 1
+
     donations.append(donation)
     print("Donation added.\n")
 
 
 def add_request_interactive(requests):
+    global next_request_id
     print("\nAdd a new request")
     print("(You can type 'back' to go to the previous step, or 'cancel' to stop.)\n")
 
@@ -696,6 +741,7 @@ def add_request_interactive(requests):
 
     # Once we exit the loop, we have a complete request
     request = {
+        "id": next_request_id,
         "shelter_name": temp["shelter_name"],
         "needed_servings": temp["needed_servings"],
         "city": temp["city"],
@@ -705,13 +751,18 @@ def add_request_interactive(requests):
         "created_at": datetime.now().isoformat(timespec="minutes"),
     }
 
+    next_request_id += 1
+
     requests.append(request)
     print("Request added.\n")
 
 
 def remove_zero_servings(donations):
     """Remove donations that have zero or negative servings from the list."""
-    donations[:] = [d for d in donations if d["servings"] > 0]
+    donations[:] = [
+        d for d in donations
+        if d.get("servings", 0) > 0 or d.get("reserved_servings", 0) > 0
+    ]
 
 
 def print_transaction_history(transactions):
@@ -760,22 +811,102 @@ def print_transaction_history(transactions):
         return
 
     for tx in filtered:
-        raw_completed = tx.get("completed_at", "")
-        display_completed = raw_completed
+        status = tx.get("status", "unknown")
+
+        # Pick the right timestamp field based on status
+        if status == "completed":
+            raw_time = tx.get("completed_at", "")
+            label_time = "completed"
+        elif status == "matched":
+            raw_time = tx.get("matched_at", "")
+            label_time = "matched"
+        elif status == "in_transit":
+            raw_time = tx.get("in_transit_at", "")
+            label_time = "in transit"
+        else:
+            raw_time = tx.get("matched_at", "") or tx.get("completed_at", "") or ""
+            label_time = status
+
+        display_time = raw_time
 
         # Try to parse ISO timestamp and reformat to MM-DD-YYYY HH:MM AM/PM
         try:
-            dt = datetime.fromisoformat(raw_completed)
-            display_completed = dt.strftime("%m-%d-%Y %I:%M %p")
+            if raw_time:
+                dt = datetime.fromisoformat(raw_time)
+                display_time = dt.strftime("%m-%d-%Y %I:%M %p")
         except ValueError:
-            # If for some reason it's not ISO, just show the raw string
             pass
 
         print(
             f'#{tx["id"]}: {tx["business_name"]} -> {tx["shelter_name"]} '
             f'({tx["servings"]} servings of {tx["food_category"]} in {tx["city"]}) '
-            f'completed at {display_completed}'
+            f'status: {status} | {label_time} at {display_time}'
         )
+
+
+def manage_confirmations(donations, requests, transactions):
+    print("\n=== Manage Confirmations ===")
+
+    pending = [tx for tx in transactions if tx.get("status") == "matched"]
+    if not pending:
+        print("No matched transactions waiting for confirmation.")
+        return
+
+    for tx in pending:
+        print(
+            f'#{tx["id"]}: {tx["business_name"]} -> {tx["shelter_name"]} '
+            f'({tx["servings"]} servings) status={tx["status"]}'
+        )
+
+    raw = input("Enter transaction ID to confirm delivery (or 0 to exit): ").strip()
+    try:
+        tx_id = int(raw)
+    except ValueError:
+        print("Invalid Input")
+        return
+
+    if tx_id == 0:
+        return
+
+    tx = next((t for t in transactions if t.get("id") == tx_id), None)
+    if not tx:
+        print("Transaction not found.")
+        return
+
+    if tx.get("status") != "matched":
+        print("That transaction is not in 'matched' status.")
+        return
+
+    # Find donation by business+city as fall back since we are not storing donation_id yet
+    don = None
+    for d in donations:
+        if d.get("business_name") == tx.get("business_name") and d.get("city") == tx.get("city"):
+            don = d
+            break
+
+    if not don:
+        print("Could not find the donation record to finalize this transaction.")
+        return
+
+    # Finalize: reserved -> deducted
+    reserved = don.get("reserved_servings", 0)
+    don["reserved_servings"] = max(0, reserved - tx["servings"])
+    don["servings"] = max(0, don.get("servings", 0) - tx["servings"])
+
+    tx["status"] = "completed"
+    tx["completed_at"] = datetime.now().isoformat(timespec="minutes")
+
+    # Find the donation involved
+    don = find_donation_by_id(donations, tx.get("donation_id"))
+    if don is None:
+        print("Could not find donation for this transaction. No inventory updated.")
+    else:
+        allocated = tx.get("servings", 0)
+
+        don["reserved_servings"] = max(0, don.get("reserved_servings", 0) - allocated)
+        don["servings"] = max(0, don.get("servings", 0) - allocated)
+
+    print("Transaction confirmed and completed.")
 
 
 if __name__ == "__main__":
@@ -787,9 +918,10 @@ if __name__ == "__main__":
         print("4. Show current donations")
         print("5. Show current requests")
         print("6. View transaction history")
-        print("7. Quit")
+        print("7. Manage Confirmations")
+        print("8. Quit")
 
-        choice = input("Choose an option (1-7): ")
+        choice = input("Choose an option (1-8): ")
 
         if choice == "1":
             add_donation_interactive(donations)
@@ -885,7 +1017,11 @@ if __name__ == "__main__":
             print_transaction_history(transactions)
 
         elif choice == "7":
+            manage_confirmations(donations, requests, transactions)
+
+        elif choice == "8":
             print("Goodbye from Nouri v1.")
             break
+
         else:
             print("Invalid choice. Please enter a number from 1 to 7.")
